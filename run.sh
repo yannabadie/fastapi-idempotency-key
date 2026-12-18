@@ -50,6 +50,7 @@ uv pip install --python "$BASE/.venv/bin/python" --quiet \
     asyncpg==0.32.0 \
     pytest==9.2.0 \
     pytest-asyncio==1.5.0 \
-    httpx==0.29.0
+    httpx==0.29.0 \
+    uvicorn==0.58.0
 
 "$BASE/.venv/bin/pytest" -v -o asyncio_default_fixture_loop_scope=function "$@"

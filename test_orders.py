@@ -1,11 +1,15 @@
 import asyncio
+import json
 import os
+import socket
+import subprocess
+import sys
 import time
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy import func, select
+from httpx import ASGITransport, AsyncClient, HTTPError
+from sqlalchemy import func, select, text
 
 os.environ.setdefault(
     "DATABASE_URL",
@@ -177,3 +181,170 @@ async def test_first_request_dies_while_duplicates_wait(client, monkeypatch):
     )
     assert sorted(r.status_code for r in responses) == [201] * 9 + [500]
     assert await count(Order) == 1
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+async def start_server() -> tuple[subprocess.Popen, str]:
+    port = free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "uvicorn",
+            "app:app",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--log-level",
+            "warning",
+        ],
+        env=os.environ.copy(),
+        cwd=os.path.dirname(os.path.abspath(__file__)),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + 15
+    async with AsyncClient() as probe:
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise AssertionError(f"server exited early with {proc.returncode}")
+            try:
+                response = await probe.get(f"{base_url}/openapi.json", timeout=0.5)
+                if response.status_code == 200:
+                    return proc, base_url
+            except HTTPError:
+                pass
+            await asyncio.sleep(0.02)
+    proc.kill()
+    proc.wait()
+    raise AssertionError("server did not start")
+
+
+async def wait_for_blocked_order_insert(probe, timeout=15) -> int:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = await probe.execute(
+            text(
+                """
+                SELECT l.pid FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                WHERE l.locktype = 'relation'
+                  AND NOT l.granted
+                  AND c.relname = 'orders'
+                LIMIT 1
+                """
+            )
+        )
+        pid = result.scalar_one_or_none()
+        if pid is not None:
+            return pid
+        await asyncio.sleep(0.02)
+    raise AssertionError("request never blocked on the orders table lock")
+
+
+async def wait_until_backend_gone(probe, pid, timeout=15) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = await probe.execute(
+            text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"),
+            {"pid": pid},
+        )
+        if result.scalar_one() == 0:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("killed server's backend did not exit")
+
+
+async def test_sigkill_mid_transaction_rolls_back_and_retry_succeeds():
+    payload = {"item": "book", "qty": 1}
+    headers = {"X-Customer": "alice", "Idempotency-Key": "sigkill-1"}
+
+    first_server, first_url = await start_server()
+    second_server = None
+    pending = None
+    lock_conn = await engine.connect()
+    client = AsyncClient(base_url=first_url, timeout=30)
+    try:
+        await lock_conn.execute(text("LOCK TABLE orders IN SHARE MODE"))
+        pending = asyncio.create_task(client.post("/orders", json=payload, headers=headers))
+        async with engine.connect() as probe:
+            blocked_pid = await wait_for_blocked_order_insert(probe)
+            key_locks = await probe.scalar(
+                text(
+                    """
+                    SELECT count(*) FROM pg_locks l
+                    JOIN pg_class c ON c.oid = l.relation
+                    WHERE l.pid = :pid
+                      AND l.locktype = 'relation'
+                      AND l.mode = 'RowExclusiveLock'
+                      AND l.granted
+                      AND c.relname = 'idempotency_keys'
+                    """
+                ),
+                {"pid": blocked_pid},
+            )
+        assert key_locks == 1
+
+        first_server.kill()
+        assert first_server.wait(timeout=10) == -9
+        with pytest.raises(HTTPError):
+            await asyncio.wait_for(pending, timeout=10)
+
+        await lock_conn.close()
+        async with engine.connect() as probe:
+            await wait_until_backend_gone(probe, blocked_pid)
+        assert await count(Order) == 0
+        assert await count(IdempotencyKey) == 0
+
+        await client.aclose()
+
+        second_server, second_url = await start_server()
+        async with AsyncClient(base_url=second_url, timeout=10) as retry_client:
+            retry = await retry_client.post("/orders", json=payload, headers=headers)
+        assert retry.status_code == 201
+
+        async with Session() as session:
+            orders = (
+                await session.execute(select(Order).where(Order.customer == "alice"))
+            ).scalars().all()
+            keys = (
+                await session.execute(
+                    select(IdempotencyKey).where(
+                        IdempotencyKey.customer == "alice",
+                        IdempotencyKey.key == "sigkill-1",
+                    )
+                )
+            ).scalars().all()
+        assert await count(Order) == 1
+        assert len(orders) == 1
+        assert len(keys) == 1
+        assert keys[0].status == 201
+        assert keys[0].body is not None
+        stored = json.loads(keys[0].body)
+        assert stored == retry.json()
+        assert stored["order_id"] == orders[0].id
+    finally:
+        if first_server.poll() is None:
+            first_server.kill()
+            first_server.wait(timeout=10)
+        if second_server is not None and second_server.poll() is None:
+            second_server.kill()
+            second_server.wait(timeout=10)
+        if pending is not None:
+            if not pending.done():
+                pending.cancel()
+            try:
+                await pending
+            except BaseException:
+                pass
+        if not lock_conn.closed:
+            await lock_conn.close()
+        if not client.is_closed:
+            await client.aclose()
