@@ -1,13 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+found=""
+if [ -n "${PGBIN:-}" ]; then
+    if [ -x "$PGBIN/initdb" ]; then
+        found="$PGBIN"
+    fi
+else
+    if command -v initdb >/dev/null 2>&1; then
+        found="$(dirname "$(command -v initdb)")"
+    elif command -v pg_config >/dev/null 2>&1; then
+        bindir="$(pg_config --bindir 2>/dev/null || true)"
+        if [ -x "$bindir/initdb" ]; then
+            found="$bindir"
+        fi
+    fi
+    if [ -z "$found" ]; then
+        for dir in /opt/homebrew/opt/postgresql@19/bin /opt/homebrew/opt/postgresql@18/bin /usr/local/opt/postgresql@18/bin; do
+            if [ -x "$dir/initdb" ]; then
+                found="$dir"
+                break
+            fi
+        done
+    fi
+    if [ -z "$found" ]; then
+        for dir in $(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V -r || true); do
+            if [ -x "$dir/initdb" ]; then
+                found="$dir"
+                break
+            fi
+        done
+    fi
+fi
+if [ -z "$found" ]; then
+    echo "initdb not found: install PostgreSQL 18 or newer, or set PGBIN" >&2
+    exit 1
+fi
+PGBIN="$found"
+
 BASE="$(mktemp -d)"
 PGDATA="$BASE/pg"
-if command -v initdb >/dev/null 2>&1; then
-    PGBIN="$(dirname "$(command -v initdb)")"
-else
-    PGBIN="$(ls -d "$HOME"/Library/studio-stack/src/postgresql-*/bin | tail -1)"
-fi
 PORT=55441
 SOCKET_DIR="$BASE"
 DBNAME=tdio

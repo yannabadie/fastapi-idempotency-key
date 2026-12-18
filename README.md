@@ -6,7 +6,9 @@ A small FastAPI + PostgreSQL sample where `POST /orders` accepts an `Idempotency
 
 ## Run
 
-Requires Python 3.14.8, PostgreSQL 18.6, and `uv`. The script creates a temporary PostgreSQL cluster and virtual environment, runs the tests, then removes both.
+Requires Python 3.14, PostgreSQL 18 or newer, and `uv`. The script creates a temporary PostgreSQL cluster and virtual environment, runs the tests, then removes both.
+
+Set `PGBIN` to the PostgreSQL bin directory if `initdb` is not on `PATH` (for example, `PGBIN=/path/to/postgres/bin ./run.sh`).
 
 ```sh
 ./run.sh

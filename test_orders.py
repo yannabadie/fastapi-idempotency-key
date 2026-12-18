@@ -13,7 +13,7 @@ from sqlalchemy import func, select, text
 
 os.environ.setdefault(
     "DATABASE_URL",
-    "postgresql+asyncpg://postgres@/tdio?host=/tmp/tdjudge&port=55441",
+    "postgresql+asyncpg://postgres@localhost:5432/tdio",
 )
 
 import app as app_module
